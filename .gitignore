@@ -1,0 +1,28 @@
+# Qwen Configuration Backup - Git Ignore
+
+# Sensitive files - NEVER commit these
+oauth_creds.json
+installation_id
+*.key
+*.pem
+*.json.enc
+
+# Machine-specific files
+debug/
+tmp/
+todos
+
+# Logs
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

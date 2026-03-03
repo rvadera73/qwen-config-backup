@@ -1,0 +1,14 @@
+{
+  "security": {
+    "auth": {
+      "selectedType": "qwen-oauth"
+    }
+  },
+  "model": {
+    "name": "coder-model"
+  },
+  "$version": 3,
+  "ui": {
+    "feedbackLastShownTimestamp": 1772554630175
+  }
+}

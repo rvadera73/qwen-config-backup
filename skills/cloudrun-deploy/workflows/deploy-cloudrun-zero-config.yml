@@ -1,0 +1,200 @@
+# Cloud Run Deployment - Zero-Config Workflow Template
+# 
+# This workflow auto-detects GCP configuration from your local gcloud setup.
+# Only GCP_SA_KEY secret is required for authentication.
+#
+# BEFORE FIRST RUN:
+# 1. Run: bash .qwen/skills/cloudrun-deploy/scripts/detect-gcp-config.sh detect --service YOUR-SERVICE-NAME
+# 2. This will auto-generate this workflow with your config embedded
+#
+# SECRETS REQUIRED:
+# - GCP_SA_KEY: Service account key JSON (only this one!)
+
+name: Deploy to Cloud Run
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  # === AUTO-DETECTED CONFIGURATION ===
+  # These values are filled in by detect-gcp-config.sh
+  SERVICE_NAME: YOUR-SERVICE-NAME-HERE  # Will be auto-filled
+  REGION: us-central1                   # Will be auto-filled
+  PROJECT_ID: YOUR-PROJECT-ID           # Will be auto-filled
+  GAR_REPO_NAME: your-artifact-repo     # Will be auto-filled
+  
+  # Build configuration
+  NODE_VERSION: '20'
+
+jobs:
+  # ===========================================
+  # Job 1: Validate (Catches naming issues)
+  # ===========================================
+  validate:
+    name: Validate Configuration
+    runs-on: ubuntu-latest
+    outputs:
+      service_name_lower: ${{ steps.validate.outputs.service_name_lower }}
+      image_uri: ${{ steps.validate.outputs.image_uri }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Validate service name (MUST be lowercase)
+        id: validate
+        run: |
+          SERVICE_NAME="${{ env.SERVICE_NAME }}"
+          SERVICE_NAME_LOWER=$(echo "$SERVICE_NAME" | tr '[:upper:]' '[:lower:]')
+          
+          # CRITICAL: GCP requires lowercase service names
+          if [[ "$SERVICE_NAME" != "$SERVICE_NAME_LOWER" ]]; then
+            echo "::error::SERVICE_NAME must be lowercase! '$SERVICE_NAME' should be '$SERVICE_NAME_LOWER'"
+            exit 1
+          fi
+          
+          # Validate format
+          if [[ ! "$SERVICE_NAME_LOWER" =~ ^[a-z][a-z0-9-]{0,62}$ ]]; then
+            echo "::error::SERVICE_NAME format invalid. Must start with letter, contain only lowercase letters/numbers/hyphens"
+            exit 1
+          fi
+          
+          echo "service_name_lower=$SERVICE_NAME_LOWER" >> $GITHUB_OUTPUT
+          
+          # Build image URI
+          SHA="${{ github.sha }}"
+          IMAGE_URI="${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.GAR_REPO_NAME }}/${SERVICE_NAME_LOWER}:${SHA}"
+          echo "image_uri=$IMAGE_URI" >> $GITHUB_OUTPUT
+          
+          echo "✓ Service name validated: $SERVICE_NAME_LOWER"
+          echo "✓ Image URI: $IMAGE_URI"
+          echo "✓ Region: ${{ env.REGION }}"
+          echo "✓ Project: ${{ env.PROJECT_ID }}"
+
+  # ===========================================
+  # Job 2: Build
+  # ===========================================
+  build:
+    name: Build Application
+    runs-on: ubuntu-latest
+    needs: validate
+    outputs:
+      image_uri: ${{ steps.build.outputs.image }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build application
+        run: npm run build
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Setup Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker ${{ env.REGION }}-docker.pkg.dev
+
+      - name: Build and Push Docker Image
+        id: build
+        run: |
+          IMAGE_URI="${{ needs.validate.outputs.image_uri }}"
+          echo "Building image: $IMAGE_URI"
+          
+          docker build --tag "${IMAGE_URI}" .
+          docker push "${IMAGE_URI}"
+          
+          echo "image=${IMAGE_URI}" >> $GITHUB_OUTPUT
+
+  # ===========================================
+  # Job 3: Deploy
+  # ===========================================
+  deploy:
+    name: Deploy to Cloud Run
+    runs-on: ubuntu-latest
+    needs: [validate, build]
+    outputs:
+      url: ${{ steps.deploy.outputs.url }}
+      service: ${{ needs.validate.outputs.service_name_lower }}
+    steps:
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Setup Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Deploy to Cloud Run
+        id: deploy
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ needs.validate.outputs.service_name_lower }}
+          region: ${{ env.REGION }}
+          image: ${{ needs.build.outputs.image_uri }}
+          flags: |
+            --allow-unauthenticated
+            --memory=512Mi
+            --cpu=1
+            --concurrency=80
+            --timeout=300
+            --min-instances=0
+            --max-instances=5
+
+      - name: Show deployment info
+        run: |
+          echo "=========================================="
+          echo "✅ Deployment Successful!"
+          echo "=========================================="
+          echo "Service: ${{ needs.validate.outputs.service_name_lower }}"
+          echo "Region: ${{ env.REGION }}"
+          echo "Project: ${{ env.PROJECT_ID }}"
+          echo "URL: ${{ steps.deploy.outputs.url }}"
+          echo "=========================================="
+
+  # ===========================================
+  # Job 4: Summary
+  # ===========================================
+  summary:
+    name: Deployment Summary
+    runs-on: ubuntu-latest
+    needs: deploy
+    if: always()
+    steps:
+      - name: Write Summary
+        run: |
+          if [[ "${{ needs.deploy.result }}" == "success" ]]; then
+            cat >> $GITHUB_STEP_SUMMARY << EOF
+          ### ✅ Deployment Successful
+
+          | Property | Value |
+          |----------|-------|
+          | Service | \`${{ needs.deploy.outputs.service }}\` |
+          | URL | ${{ needs.deploy.outputs.url }} |
+          | Region | ${{ env.REGION }} |
+          | Project | ${{ env.PROJECT_ID }} |
+          | Image | ${{ needs.build.outputs.image_uri }} |
+          EOF
+          else
+            cat >> $GITHUB_STEP_SUMMARY << EOF
+          ### ❌ Deployment Failed
+
+          Check the workflow logs for details.
+          EOF
+          fi
